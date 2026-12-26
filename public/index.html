@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#070a1a" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="icon" type="image/png" href="/icon-192.png" />
+  <link rel="apple-touch-icon" href="/icon-192.png" />
+  <title>To-Do Agent</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="aurora aurora-a"></div>
+  <div class="aurora aurora-b"></div>
+  <div class="aurora aurora-c"></div>
+
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <div class="logo">✓</div>
+        <h1>To-Do Agent</h1>
+      </div>
+      <div class="health" id="health"><span class="dot"></span><span id="healthText">Checking Ollama…</span></div>
+    </header>
+
+    <main class="main">
+      <section class="hero">
+        <p class="eyebrow"><span class="eyebrow-dot"></span>AI workflow · Local · Private</p>
+        <h2 class="hero-title">What do you want to<br /><em>get done</em> today?</h2>
+      </section>
+
+      <section class="composer glass">
+        <label class="sr-only" for="workInput">What do you want to get done?</label>
+        <textarea id="workInput" rows="3" placeholder="Example: Research 3 competitors, write a launch email to client@example.com, and prepare a budget plan."></textarea>
+        <div class="composer-row">
+          <span class="hint">Self runs automatically · Outside &amp; Yours wait for your approval · Ctrl + Enter</span>
+          <button id="runBtn" class="primary-btn"><span>Run work</span><span class="arrow">→</span></button>
+        </div>
+      </section>
+
+      <section class="recent hidden" id="recentSection">
+        <p class="label">Recent</p>
+        <div id="history" class="history"></div>
+      </section>
+
+      <section id="jobArea" class="job-area"></section>
+    </main>
+  </div>
+
+  <!-- PIN login (when opened from another device like a phone) -->
+  <div id="loginModal" class="login-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="loginTitle">
+    <div class="login-card glass">
+      <div class="logo login-logo">✓</div>
+      <p class="modal-kicker">Private access</p>
+      <h2 id="loginTitle">Enter your PIN</h2>
+      <p class="login-sub">Ye app aapke PC pe hai. Phone se use karne ke liye PIN daalo.</p>
+      <label class="sr-only" for="pinInput">PIN</label>
+      <input id="pinInput" class="pin-input" type="password" inputmode="numeric" autocomplete="off" maxlength="32" placeholder="••••" />
+      <p id="loginError" class="login-error hidden"></p>
+      <button id="loginBtn" class="primary-btn"><span>Unlock</span><span class="arrow">→</span></button>
+    </div>
+  </div>
+
+  <!-- Approval popup -->
+  <div id="approvalModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="aprTitle">
+    <div class="modal">
+      <div class="modal-head">
+        <div class="modal-icon" id="aprIcon">✉</div>
+        <div class="modal-titles">
+          <p class="modal-kicker" id="aprKicker">Approval needed</p>
+          <h2 id="aprTitle">Send this email?</h2>
+        </div>
+        <button class="icon-btn" id="aprClose" aria-label="Close">×</button>
+      </div>
+      <div id="aprBody" class="modal-body"></div>
+      <p class="modal-note">Kuch bhi aapke approval ke bina send nahi hoga.</p>
+      <div class="modal-actions">
+        <button id="aprReject" class="ghost-btn">Reject</button>
+        <button id="aprApprove" class="primary-btn">Approve &amp; send</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Work done popup -->
+  <div id="doneModal" class="done-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="doneTitle">
+    <div class="done-card">
+      <div class="done-ring"><span></span></div>
+      <p class="done-kicker">All work finished</p>
+      <h2 id="doneTitle">Work is done.</h2>
+      <p class="done-sub" id="doneSub"></p>
+      <div class="done-stats" id="doneStats"></div>
+      <div class="done-actions">
+        <button id="doneView" class="primary-btn">View details</button>
+        <button id="doneClose" class="ghost-btn">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
