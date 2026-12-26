@@ -1,0 +1,19 @@
+STATUS: Server running and verified.
+
+SERVER: http://localhost:3000 (PID 2708, background shell sh_2b25f5b51001p3089UsrjRy32u)
+
+VERIFIED:
+- Hint chip "check my system" present on welcome screen
+- 51/51 tests pass (last checked)
+- All backend lib/ files present and valid
+- data/: jobs=[], memory=[], schedules=[] (clean)
+- Git: pushed to origin/main
+
+FEATURES ACTIVE:
+- Instant commands: check my system (2.5s report), clean temp files (approval modal), kill process (validation)
+- Single streaming agent
+- Premium chat-first UI with slide-over drawers
+- System health: CPU/RAM/disk/battery/processes/startup apps
+- Trust guards: MAX_TOOL_ROUNDS=4 + CLAIMS_ACTION regex
+
+RISK: qwen3:4b CPU model speed fixed (~6.7 tok/s); open-ended jobs 55-70s; SSE endpoint not built (polling+flush works); LM Studio llama-server (~2.4GB RAM) running in background
