@@ -55,7 +55,7 @@ Email sending is disabled until SMTP details are added to `.env`; it sends **onl
 npm test
 ```
 
-Runs the `node:test` suite with a fake LLM (no Ollama needed): pipeline classification/approvals/retries/file sandbox, mailer, memory, schedule parser + scheduler, model preference, planner steps + follow-up context.
+Runs the `node:test` suite with a fake LLM (no Ollama needed): pipeline classification/approvals/retries/file sandbox/tool approvals, mailer (real SMTP path), memory, schedule parser + scheduler, model preference, planner steps + follow-up context, PIN auth + login guard, system tools sandbox, phone ADB, Telegram approvals.
 
 ## Project layout
 

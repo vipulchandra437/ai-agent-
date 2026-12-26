@@ -29,7 +29,7 @@ const loginGuard = createLoginGuard();
 
 const store = new Store(path.join(root, 'data', 'jobs.json'));
 const memory = new Memory(path.join(root, 'data', 'memory.json'));
-const system = createSystem();
+const system = createSystem({ projectRoot: root });
 const phone = createPhone({ projectRoot: root });
 const tools = createTools({ system, phone });
 
@@ -85,10 +85,28 @@ const scheduler = new Scheduler({
     return job.id;
   },
 });
+
+// Shared by the HTTP API and Telegram: remember commands and schedules are handled without the LLM.
+function submitText(text) {
+  const clean = String(text ?? '').trim();
+  if (!clean) throw new PipelineError('text is required');
+  const remember = parseRemember(clean);
+  if (remember) {
+    const item = memory.add(remember);
+    return pipeline.recordNote(clean, `Remember: ${item.text}`, `Yaad rakh liya: ${item.text}`);
+  }
+  const schedule = scheduler.create(clean);
+  if (schedule) return { scheduled: true, schedule };
+  return pipeline.startJob(clean);
+}
+
 tg = createTelegram({
   token: process.env.TELEGRAM_BOT_TOKEN || '',
   chatIds,
-  onMessage: async (text) => pipeline.startJob(text),
+  onMessage: async (text) => {
+    const r = submitText(text);
+    return r.scheduled ? { id: r.schedule.id, title: `Scheduled: ${r.schedule.label} — ${r.schedule.text}` } : r;
+  },
   onCallback: async (jobId, aprId, decision) => {
     const job = await pipeline.resolveApproval(jobId, aprId, decision);
     const apr = job.approvals.find((a) => a.id === aprId);
@@ -208,16 +226,7 @@ const server = http.createServer(async (req, res) => {
       }
       if (p === '/api/jobs' && req.method === 'POST') {
         const { text } = await readBody(req);
-        const clean = String(text ?? '').trim();
-        if (!clean) throw new PipelineError('text is required');
-        const remember = parseRemember(clean);
-        if (remember) {
-          const item = memory.add(remember);
-          return send(res, 201, pipeline.recordNote(clean, `Remember: ${item.text}`, `Yaad rakh liya: ${item.text}`));
-        }
-        const schedule = scheduler.create(clean);
-        if (schedule) return send(res, 201, { scheduled: true, schedule });
-        return send(res, 201, pipeline.startJob(clean));
+        return send(res, 201, submitText(text));
       }
       m = p.match(/^\/api\/jobs\/([\w-]+)$/);
       if (m && req.method === 'GET') {

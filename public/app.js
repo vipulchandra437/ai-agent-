@@ -37,6 +37,8 @@ let lastJobJson = '';
 const autoShown = new Set();
 let openApproval = null;
 const doneSeen = new Set(JSON.parse(localStorage.getItem('todo.doneSeen') || '[]'));
+// Jobs that finished before this browser first opened the app should not pop the "done" modal.
+let quietDone = !localStorage.getItem('todo.doneSeen');
 
 function saveDoneSeen() {
   localStorage.setItem('todo.doneSeen', JSON.stringify([...doneSeen]));
@@ -541,16 +543,16 @@ async function refresh() {
   }
 
   let newestDone = null;
+  let seenChanged = quietDone;
   for (const j of jobs) {
     if (j.status === 'done' && !doneSeen.has(j.id)) {
       doneSeen.add(j.id);
-      newestDone = j;
+      if (!quietDone) newestDone = j;
     }
   }
-  if (newestDone) {
-    saveDoneSeen();
-    showDone(newestDone);
-  }
+  quietDone = false;
+  if (newestDone || seenChanged) saveDoneSeen();
+  if (newestDone) showDone(newestDone);
 
   renderJob();
 }
@@ -575,7 +577,11 @@ async function submitWork() {
     localStorage.setItem('todo.current', res.id);
     currentId = res.id;
     lastJobJson = '';
-    if (String(res.title || '').startsWith('Remember:')) showToast('Memory mein save ho gaya.');
+    if (String(res.title || '').startsWith('Remember:')) {
+      // Instant memory note: no big "Work is done" popup.
+      quietDone = true;
+      showToast('Memory mein save ho gaya.');
+    }
     await refresh();
   } catch (err) {
     if (err.status === 401) return showLogin();
