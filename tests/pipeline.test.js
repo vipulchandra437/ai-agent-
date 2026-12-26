@@ -5,55 +5,18 @@ import os from 'node:os';
 import path from 'node:path';
 import { Pipeline } from '../lib/pipeline.js';
 import { Store } from '../lib/store.js';
+import { createSystem } from '../lib/system.js';
+import { createTools } from '../lib/tools.js';
 
-const DEFAULT_TASKS = [
-  { title: 'Write launch plan', bucket: 'self' },
-  { title: 'Email client the plan', bucket: 'outside' },
-  { title: 'Confirm budget', bucket: 'yours' },
-];
+const agentJson = (data) => JSON.stringify({ reply: '', plan: [], done: [], files: [], actions: [], tools: [], ...data });
 
-function makeSetup({ tasks, workerFor, classifierFor, testerPass = () => true, sendFails = false } = {}) {
-  const calls = { classifier: 0, researcher: 0, worker: [], tester: [], sent: [] };
-  const llm = async (messages) => {
-    const sys = messages[0].content;
+function makeSetup({ solveFor, instant = null, sendFails = false, getContext = null, tools = null, store = null } = {}) {
+  const calls = { solve: [], sent: [] };
+  const llm = async (messages, opts = {}) => {
     const user = messages[1]?.content || '';
-    if (sys.startsWith('[CLASSIFIER]')) {
-      calls.classifier++;
-      if (classifierFor) {
-        const out = classifierFor(calls.classifier);
-        if (out !== undefined) return out;
-      }
-      return JSON.stringify({ tasks: tasks || DEFAULT_TASKS });
-    }
-    if (sys.startsWith('[RESEARCHER]')) {
-      calls.researcher++;
-      return 'Notes: keep it short.';
-    }
-    if (sys.startsWith('[WORKER]')) {
-      calls.worker.push(user);
-      if (workerFor) return workerFor(user, calls.worker.length);
-      if (user.includes('Email client the plan')) {
-        return JSON.stringify({
-          content: 'Draft ready',
-          files: [],
-          actions: [{ type: 'email', to: 'client@example.com', subject: 'Plan', body: 'Hi, here is the plan.' }],
-        });
-      }
-      if (user.includes('Write launch plan')) {
-        return JSON.stringify({
-          content: 'Plan done',
-          files: [{ path: 'plans/launch.md', content: '# Launch\n- step 1' }],
-          actions: [],
-        });
-      }
-      return JSON.stringify({ content: 'Done', files: [], actions: [] });
-    }
-    if (sys.startsWith('[TESTER]')) {
-      const n = calls.tester.push(user);
-      const result = testerPass(n, user);
-      return JSON.stringify(typeof result === 'boolean' ? { pass: result, feedback: result ? '' : 'Not good enough' } : result);
-    }
-    throw new Error('Unexpected prompt');
+    calls.solve.push({ system: messages[0].content, user, opts });
+    if (solveFor) return solveFor(user, calls.solve.length, opts);
+    return agentJson({ reply: 'Ho gaya.' });
   };
   const mailer = {
     async sendEmail(m) {
@@ -66,120 +29,126 @@ function makeSetup({ tasks, workerFor, classifierFor, testerPass = () => true, s
     },
   };
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'todo-agent-'));
-  const store = new Store(null);
-  const pipeline = new Pipeline({ llm, store, mailer, workspaceDir: tmp });
-  return { pipeline, store, calls, tmp };
+  const pipeline = new Pipeline({ llm, store: store || new Store(null), mailer, workspaceDir: tmp, instant, tools, getContext });
+  return { pipeline, store: pipeline.store, calls, tmp };
 }
 
-test('classifies work into self / outside / yours and completes internal task with verified files', async () => {
-  const { pipeline, store, tmp } = makeSetup();
-  const started = pipeline.startJob('Write launch plan, email client, confirm budget');
+test('one agent call answers and saves the requested file', async () => {
+  const { pipeline, store, tmp, calls } = makeSetup({
+    solveFor: () =>
+      agentJson({
+        reply: 'Plan ready.',
+        plan: ['Draft plan', 'Save file'],
+        done: ['Draft plan', 'Save file'],
+        files: [{ path: 'plans/launch.md', content: '# Launch\n- step 1' }],
+      }),
+  });
+  const started = pipeline.startJob('Write launch plan and save it as plans/launch.md');
   await pipeline.wait(started.id);
   const job = store.get(started.id);
 
-  assert.deepEqual(job.tasks.map((t) => t.bucket), ['self', 'outside', 'yours']);
-  const self = job.tasks[0];
-  assert.equal(self.status, 'done');
-  assert.equal(self.files[0].path, 'plans/launch.md');
-  assert.ok(fs.existsSync(path.join(tmp, started.id, self.id, 'plans', 'launch.md')));
-  assert.equal(job.status, 'waiting_approval');
+  assert.equal(calls.solve.length, 1);
+  assert.match(calls.solve[0].system, /^\[AGENT\]/);
+  assert.equal(job.status, 'done');
+  assert.equal(job.tasks.length, 1);
+  assert.equal(job.tasks[0].status, 'done');
+  assert.equal(job.tasks[0].output, 'Plan ready.');
+  assert.deepEqual(job.tasks[0].plan, ['Draft plan', 'Save file']);
+  assert.deepEqual(job.tasks[0].stepsDone, ['Draft plan', 'Save file']);
+  assert.equal(job.tasks[0].files[0].path, 'plans/launch.md');
+  assert.ok(fs.existsSync(path.join(tmp, started.id, job.tasks[0].id, 'plans', 'launch.md')));
+});
+
+test('memory and recent work reach the agent prompt', async () => {
+  const { pipeline, store, calls } = makeSetup({
+    getContext: () => 'Memory:\n- My name is Vipul',
+    solveFor: () => agentJson({ reply: 'Theek hai Vipul.' }),
+  });
+  const started = pipeline.startJob('Write launch plan');
+  await pipeline.wait(started.id);
+  const job = store.get(started.id);
+
+  assert.match(calls.solve[0].user, /My name is Vipul/);
+  assert.match(calls.solve[0].system, /"plan"/);
+  assert.equal(job.tasks[0].status, 'done');
 });
 
 test('email waits for approval and sends only after approve', async () => {
-  const { pipeline, store, calls } = makeSetup();
-  const started = pipeline.startJob('work');
+  const { pipeline, store, calls } = makeSetup({
+    solveFor: () =>
+      agentJson({
+        reply: 'Draft ready.',
+        actions: [{ type: 'email', to: 'client@example.com', subject: 'Plan', body: 'Hi, here is the plan.' }],
+      }),
+  });
+  const started = pipeline.startJob('Email the launch plan to client@example.com');
   await pipeline.wait(started.id);
   let job = store.get(started.id);
 
-  const task = job.tasks.find((t) => t.bucket === 'outside');
-  assert.equal(task.status, 'waiting_approval');
-  const apr = job.approvals.find((a) => a.taskId === task.id);
+  assert.equal(job.status, 'waiting_approval');
+  assert.equal(job.tasks[0].status, 'waiting_approval');
+  const apr = job.approvals[0];
   assert.equal(apr.kind, 'send');
+  assert.equal(apr.type, 'email');
   assert.equal(calls.sent.length, 0);
+  assert.match(calls.solve[0].system, /"actions"/);
 
   await pipeline.resolveApproval(job.id, apr.id, 'approve');
   job = store.get(job.id);
   assert.equal(job.approvals.find((a) => a.id === apr.id).status, 'sent');
   assert.deepEqual(calls.sent, [{ type: 'email', to: 'client@example.com', subject: 'Plan', body: 'Hi, here is the plan.' }]);
-  assert.equal(job.tasks.find((t) => t.id === task.id).status, 'done');
+  assert.equal(job.tasks[0].status, 'done');
+  assert.equal(job.status, 'done');
 });
 
 test('reject cancels the email without sending', async () => {
-  const { pipeline, store, calls } = makeSetup();
-  const started = pipeline.startJob('work');
+  const { pipeline, store, calls } = makeSetup({
+    solveFor: () =>
+      agentJson({
+        reply: 'Draft ready.',
+        actions: [{ type: 'email', to: 'client@example.com', subject: 'Plan', body: 'Hi' }],
+      }),
+  });
+  const started = pipeline.startJob('Email the plan to client@example.com');
   await pipeline.wait(started.id);
   let job = store.get(started.id);
-  const task = job.tasks.find((t) => t.bucket === 'outside');
-  const apr = job.approvals.find((a) => a.taskId === task.id);
+  const apr = job.approvals[0];
 
   await pipeline.resolveApproval(job.id, apr.id, 'reject');
   job = store.get(job.id);
   assert.equal(calls.sent.length, 0);
   assert.equal(job.approvals.find((a) => a.id === apr.id).status, 'rejected');
-  assert.equal(job.tasks.find((t) => t.id === task.id).status, 'cancelled');
+  assert.equal(job.tasks[0].status, 'cancelled');
+  assert.equal(job.status, 'done');
 });
 
 test('failed send is reported and nothing is marked sent', async () => {
-  const { pipeline, store, calls } = makeSetup({ tasks: [{ title: 'Email client the plan', bucket: 'outside' }], sendFails: true });
-  const started = pipeline.startJob('work');
+  const { pipeline, store, calls } = makeSetup({
+    sendFails: true,
+    solveFor: () =>
+      agentJson({
+        reply: 'Draft ready.',
+        actions: [{ type: 'email', to: 'client@example.com', subject: 'Plan', body: 'Hi' }],
+      }),
+  });
+  const started = pipeline.startJob('Email the plan to client@example.com');
   await pipeline.wait(started.id);
   let job = store.get(started.id);
-  const apr = job.approvals[0];
 
-  await pipeline.resolveApproval(job.id, apr.id, 'approve');
+  await pipeline.resolveApproval(job.id, job.approvals[0].id, 'approve');
   job = store.get(job.id);
   assert.equal(calls.sent.length, 0);
   assert.equal(job.approvals[0].status, 'error');
   assert.match(job.approvals[0].error, /SMTP not configured/);
   assert.equal(job.tasks[0].status, 'failed');
+  assert.match(job.tasks[0].error, /SMTP not configured/);
 });
 
-test('yours task asks approval before any work starts, then runs on approve', async () => {
-  const { pipeline, store, calls } = makeSetup({ tasks: [{ title: 'Confirm budget', bucket: 'yours' }] });
-  const started = pipeline.startJob('Confirm budget');
-  await pipeline.wait(started.id);
-  let job = store.get(started.id);
-
-  assert.equal(job.tasks[0].status, 'waiting_approval');
-  assert.equal(job.approvals[0].kind, 'decision');
-  assert.equal(calls.researcher, 0);
-  assert.equal(calls.worker.length, 0);
-
-  const returned = await pipeline.resolveApproval(job.id, job.approvals[0].id, 'approve');
-  assert.equal(returned.status, 'running');
-  await pipeline.wait(job.id);
-  job = store.get(job.id);
-  assert.equal(job.tasks[0].status, 'done');
-  assert.equal(job.status, 'done');
-  assert.equal(calls.researcher, 1);
-  assert.equal(calls.worker.length, 1);
-});
-
-test('classifier retries a bad response and normalizes bucket case', async () => {
+test('send actions invented on a normal request are dropped', async () => {
   const { pipeline, store, calls } = makeSetup({
-    classifierFor: (call) =>
-      call === 1 ? '{"tasks":[]}' : '{"tasks":[{"title":"Send report","bucket":"Outside"}]}',
-    workerFor: () =>
-      JSON.stringify({ content: 'Draft', files: [], actions: [{ type: 'message', to: 'bob', body: 'hi' }] }),
-  });
-  const started = pipeline.startJob('send report to bob');
-  await pipeline.wait(started.id);
-  const job = store.get(started.id);
-
-  assert.equal(calls.classifier, 2);
-  assert.equal(job.tasks.length, 1);
-  assert.equal(job.tasks[0].bucket, 'outside');
-  assert.equal(job.tasks[0].status, 'waiting_approval');
-  assert.equal(job.approvals[0].kind, 'send');
-  assert.equal(calls.sent.length, 0);
-});
-
-test('actions invented on an internal task are ignored and create no approval', async () => {
-  const { pipeline, store, calls } = makeSetup({
-    tasks: [{ title: 'Write launch plan', bucket: 'self' }],
-    workerFor: () =>
-      JSON.stringify({
-        content: 'Plan done',
+    solveFor: () =>
+      agentJson({
+        reply: 'Plan done.',
         files: [{ path: 'plan.md', content: '# Plan' }],
         actions: [{ type: 'email', to: 'boss@example.com', subject: 'Plan', body: 'Done' }],
       }),
@@ -191,134 +160,337 @@ test('actions invented on an internal task are ignored and create no approval', 
   assert.equal(job.tasks[0].status, 'done');
   assert.equal(job.approvals.length, 0);
   assert.equal(calls.sent.length, 0);
+  assert.doesNotMatch(calls.solve[0].system, /"actions"/);
 });
 
-test('rejecting a yours task cancels it without running work', async () => {
-  const { pipeline, store, calls } = makeSetup({ tasks: [{ title: 'Confirm budget', bucket: 'yours' }] });
-  const started = pipeline.startJob('Confirm budget');
+test('read-only tool runs immediately and its result comes back to the agent', async () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'pipe-read-'));
+  const work = path.join(base, 'work');
+  fs.mkdirSync(work);
+  fs.writeFileSync(path.join(work, 'in.txt'), 'file body');
+  const tools = createTools({ system: createSystem({ roots: [{ alias: 'work', dir: work }] }) });
+  const { pipeline, store, calls } = makeSetup({
+    tools,
+    solveFor: (user, n) => {
+      if (n === 1) return agentJson({ reply: '', plan: ['List work folder'], tools: [{ tool: 'list_files', path: 'work' }] });
+      return agentJson({ reply: 'Work folder mein in.txt hai.', done: ['List work folder'] });
+    },
+  });
+  const started = pipeline.startJob('List files in work folder');
+  await pipeline.wait(started.id);
+  const job = store.get(started.id);
+
+  assert.equal(calls.solve.length, 2);
+  assert.equal(job.approvals.length, 0);
+  assert.equal(job.tasks[0].status, 'done');
+  assert.equal(job.tasks[0].toolLog[0].tool, 'list_files');
+  assert.equal(job.tasks[0].toolLog[0].ok, true);
+  assert.match(job.tasks[0].toolLog[0].output, /in\.txt/);
+  assert.match(calls.solve[1].user, /System tool results so far/);
+  assert.match(calls.solve[1].user, /in\.txt/);
+  assert.equal(job.tasks[0].output, 'Work folder mein in.txt hai.');
+});
+
+test('mutating tool waits for approval, then runs and finishes the task', async () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'pipe-tools-'));
+  const work = path.join(base, 'work');
+  fs.mkdirSync(work);
+  const tools = createTools({ system: createSystem({ roots: [{ alias: 'work', dir: work }] }) });
+  const { pipeline, store, calls } = makeSetup({
+    tools,
+    solveFor: (user, n) => {
+      if (n === 1) {
+        return agentJson({
+          reply: '',
+          plan: ['Write file'],
+          tools: [{ tool: 'write_file', path: 'work/out.txt', content: 'saved by tool' }],
+        });
+      }
+      return agentJson({ reply: 'File saved on your PC.', plan: ['Write file'], done: ['Write file'] });
+    },
+  });
+  const started = pipeline.startJob('Save note on PC');
   await pipeline.wait(started.id);
   let job = store.get(started.id);
 
-  await pipeline.resolveApproval(job.id, job.approvals[0].id, 'reject');
+  assert.equal(job.status, 'waiting_approval');
+  assert.equal(job.tasks[0].status, 'waiting_approval');
+  assert.equal(job.approvals.length, 1);
+  const apr = job.approvals[0];
+  assert.equal(apr.kind, 'tool');
+  assert.equal(apr.tool, 'write_file');
+  assert.equal(fs.existsSync(path.join(work, 'out.txt')), false);
+
+  await pipeline.resolveApproval(job.id, apr.id, 'approve');
+  await pipeline.wait(job.id);
   job = store.get(job.id);
-  assert.equal(job.tasks[0].status, 'cancelled');
+
+  assert.equal(fs.readFileSync(path.join(work, 'out.txt'), 'utf8'), 'saved by tool');
+  assert.equal(job.approvals[0].status, 'executed');
+  assert.equal(job.tasks[0].status, 'done');
   assert.equal(job.status, 'done');
-  assert.equal(calls.worker.length, 0);
+  assert.equal(job.tasks[0].output, 'File saved on your PC.');
+  assert.match(job.tasks[0].toolLog[0].output, /Wrote 13 bytes/);
+  assert.equal(calls.solve.length, 2);
 });
 
-test('tester failure retries the worker and passes feedback', async () => {
-  const { pipeline, store, calls } = makeSetup({
-    tasks: [{ title: 'Write launch plan', bucket: 'self' }],
-    testerPass: (n) => n >= 2,
-  });
-  const started = pipeline.startJob('Write launch plan');
-  await pipeline.wait(started.id);
-  const job = store.get(started.id);
-
-  assert.equal(job.tasks[0].status, 'done');
-  assert.equal(job.tasks[0].attempts, 2);
-  assert.equal(calls.worker.length, 2);
-  assert.match(calls.worker[1], /Not good enough/);
-});
-
-test('task fails after 3 failed verifications', async () => {
+test('rejecting a mutating tool logs it and lets the agent reply without running it', async () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'pipe-reject-'));
+  const work = path.join(base, 'work');
+  fs.mkdirSync(work);
+  const tools = createTools({ system: createSystem({ roots: [{ alias: 'work', dir: work }] }) });
   const { pipeline, store } = makeSetup({
-    tasks: [{ title: 'Write launch plan', bucket: 'self' }],
-    testerPass: () => false,
-  });
-  const started = pipeline.startJob('Write launch plan');
-  await pipeline.wait(started.id);
-  const job = store.get(started.id);
-
-  assert.equal(job.tasks[0].status, 'failed');
-  assert.equal(job.tasks[0].attempts, 3);
-  assert.equal(job.status, 'done');
-});
-
-test('classifier minutes are normalized and agent active time is tracked', async () => {
-  const { pipeline, store } = makeSetup({
-    classifierFor: () =>
-      JSON.stringify({
-        tasks: [
-          { title: 'Write launch plan', bucket: 'self', minutes: '45' },
-          { title: 'Email client the plan', bucket: 'outside', minutes: 9999 },
-          { title: 'Confirm budget', bucket: 'yours', minutes: 'abc' },
-        ],
-      }),
-    workerFor: (user) =>
-      JSON.stringify({
-        content: 'Done',
-        files: [],
-        actions: user.includes('Email client')
-          ? [{ type: 'email', to: 'client@example.com', subject: 'Plan', body: 'Hi' }]
-          : [],
-      }),
-  });
-  const started = pipeline.startJob('work');
-  await pipeline.wait(started.id);
-  const job = store.get(started.id);
-
-  assert.deepEqual(job.tasks.map((t) => t.estMinutes), [45, 480, 15]);
-  for (const t of job.tasks) assert.equal(typeof t.agentMs, 'number');
-  assert.ok(job.tasks[0].agentMs >= 0);
-});
-
-test('classifier keeps non-send tasks out of the outside bucket', async () => {
-  const { pipeline, store } = makeSetup({
-    classifierFor: () => JSON.stringify({ tasks: [{ title: 'Save note', bucket: 'outside', minutes: 20 }] }),
-    workerFor: () =>
-      JSON.stringify({ content: 'Note', files: [{ path: 'note.md', content: '# Note\nReal content' }], actions: [] }),
-  });
-  const started = pipeline.startJob('save a note');
-  await pipeline.wait(started.id);
-  const job = store.get(started.id);
-
-  assert.equal(job.tasks[0].bucket, 'self');
-  assert.equal(job.tasks[0].status, 'done');
-  assert.equal(job.approvals.length, 0);
-});
-
-test('invalid worker JSON is retried instead of failing the task', async () => {
-  const { pipeline, store, calls } = makeSetup({
-    tasks: [{ title: 'Write launch plan', bucket: 'self' }],
-    workerFor: (user, n) =>
-      n === 1 ? 'this is not json' : JSON.stringify({ content: 'Plan done', files: [], actions: [] }),
-  });
-  const started = pipeline.startJob('Write launch plan');
-  await pipeline.wait(started.id);
-  const job = store.get(started.id);
-
-  assert.equal(job.tasks[0].status, 'done');
-  assert.equal(job.tasks[0].attempts, 2);
-  assert.equal(calls.worker.length, 2);
-});
-
-test('a broken task does not stop the other tasks from finishing', async () => {
-  const { pipeline, store } = makeSetup({
-    tasks: [
-      { title: 'Write launch plan', bucket: 'self' },
-      { title: 'Email client the plan', bucket: 'outside' },
-    ],
-    workerFor: (user) => {
-      if (user.includes('Write launch plan')) return 'not json';
-      return JSON.stringify({
-        content: 'Draft ready',
-        files: [],
-        actions: [{ type: 'email', to: 'client@example.com', subject: 'Plan', body: 'Hi' }],
-      });
+    tools,
+    solveFor: (user, n) => {
+      if (n === 1) return agentJson({ reply: '', tools: [{ tool: 'delete_path', path: 'work/a.txt' }] });
+      return agentJson({ reply: 'Theek hai, delete nahi kiya.' });
     },
   });
-  const started = pipeline.startJob('work');
+  const started = pipeline.startJob('Delete work/a.txt?');
+  await pipeline.wait(started.id);
+  const job = store.get(started.id);
+  const apr = job.approvals[0];
+
+  await pipeline.resolveApproval(job.id, apr.id, 'reject');
+  await pipeline.wait(job.id);
+  const after = store.get(job.id);
+  assert.equal(after.approvals[0].status, 'rejected');
+  assert.equal(after.tasks[0].toolLog[0].ok, false);
+  assert.match(after.tasks[0].toolLog[0].output, /rejected/);
+  assert.equal(after.tasks[0].output, 'Theek hai, delete nahi kiya.');
+  assert.equal(after.tasks[0].status, 'done');
+});
+
+test('invalid agent JSON is retried, then the task fails cleanly', async () => {
+  const { pipeline, store, calls } = makeSetup({
+    solveFor: (user, n) => (n === 1 ? 'this is not json' : agentJson({ reply: 'Second try worked.' })),
+  });
+  const first = pipeline.startJob('Write launch plan');
+  await pipeline.wait(first.id);
+  assert.equal(store.get(first.id).tasks[0].status, 'done');
+  assert.equal(store.get(first.id).tasks[0].attempts, 2);
+  assert.equal(calls.solve.length, 2);
+  assert.match(calls.solve[1].user, /previous attempt failed/i);
+
+  const broken = makeSetup({ solveFor: () => 'always broken' });
+  const second = broken.pipeline.startJob('Write launch plan');
+  await broken.pipeline.wait(second.id);
+  const job = broken.store.get(second.id);
+  assert.equal(job.tasks[0].status, 'failed');
+  assert.equal(job.tasks[0].attempts, 2);
+  assert.match(job.tasks[0].error, /previous attempt failed/i);
+  assert.equal(job.status, 'done');
+});
+
+test('empty reply is retried and then fails if still empty', async () => {
+  const { pipeline, store, calls } = makeSetup({
+    solveFor: (user, n) => (n === 1 ? agentJson({ reply: '' }) : agentJson({ reply: 'Ab jawab hai.' })),
+  });
+  const started = pipeline.startJob('Say something');
+  await pipeline.wait(started.id);
+  const job = store.get(started.id);
+  assert.equal(job.tasks[0].status, 'done');
+  assert.equal(job.tasks[0].attempts, 2);
+  assert.equal(job.tasks[0].output, 'Ab jawab hai.');
+  assert.match(calls.solve[1].user, /reply was empty/);
+
+  const empty = makeSetup({ solveFor: () => agentJson({ reply: '' }) });
+  const second = empty.pipeline.startJob('Say something');
+  await empty.pipeline.wait(second.id);
+  assert.equal(empty.store.get(second.id).tasks[0].status, 'failed');
+});
+
+test('streamed reply is saved while the job is still working', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'todo-stream-'));
+  const st = new Store(null);
+  let jobId = '';
+  let midOutput = null;
+  const llm = async (messages, opts) => {
+    opts.onDelta('{"reply":"Half');
+    await new Promise((r) => setTimeout(r, 60));
+    midOutput = st.get(jobId).tasks[0].output;
+    return agentJson({ reply: 'Halfway done' });
+  };
+  const pipeline = new Pipeline({ llm, store: st, mailer: {}, workspaceDir: tmp });
+  const job = pipeline.startJob('Say hello');
+  jobId = job.id;
+  await pipeline.wait(job.id);
+  assert.equal(midOutput, 'Half');
+  assert.equal(st.get(job.id).tasks[0].output, 'Halfway done');
+});
+
+test('unsafe file paths are rejected and nothing is written outside the task workspace', async () => {
+  const { pipeline, store, tmp, calls } = makeSetup({
+    solveFor: () =>
+      agentJson({ reply: 'bad', files: [{ path: '../evil.txt', content: 'x' }] }),
+  });
+  const started = pipeline.startJob('Write launch plan');
   await pipeline.wait(started.id);
   const job = store.get(started.id);
 
   assert.equal(job.tasks[0].status, 'failed');
-  assert.match(job.tasks[0].error, /Worker error/);
-  assert.equal(job.tasks[1].status, 'waiting_approval');
+  assert.match(job.tasks[0].error, /Unsafe path/);
+  assert.equal(fs.existsSync(path.join(tmp, started.id, 'evil.txt')), false);
+  assert.equal(calls.solve.length, 2);
+});
+
+test('instant handler answers without the LLM, and failures are reported cleanly', async () => {
+  const calls = { solve: 0 };
+  const instant = async (text) => {
+    if (text === 'list desktop') return { output: 'Folder C:\\Desktop:\n      a.txt', toolLog: [{ tool: 'list_files', args: { path: 'desktop' }, ok: true, output: 'x' }] };
+    if (text === 'break') return { failed: true, output: 'Folder not found: C:\\Nope' };
+    return null;
+  };
+  const { pipeline, store } = makeSetup({
+    instant,
+    solveFor: () => {
+      calls.solve++;
+      return agentJson({ reply: 'Agent answer.' });
+    },
+  });
+
+  const fast = pipeline.startJob('list desktop');
+  await pipeline.wait(fast.id);
+  const fastJob = store.get(fast.id);
+  assert.equal(fastJob.status, 'done');
+  assert.equal(fastJob.tasks[0].instant, true);
+  assert.equal(fastJob.tasks[0].output, 'Folder C:\\Desktop:\n      a.txt');
+  assert.equal(fastJob.tasks[0].toolLog[0].tool, 'list_files');
+  assert.equal(calls.solve, 0);
+
+  const broken = pipeline.startJob('break');
+  await pipeline.wait(broken.id);
+  const brokenJob = store.get(broken.id);
+  assert.equal(brokenJob.tasks[0].status, 'failed');
+  assert.match(brokenJob.tasks[0].error, /Folder not found/);
+  assert.equal(calls.solve, 0);
+
+  const normal = pipeline.startJob('plan my week');
+  await pipeline.wait(normal.id);
+  assert.equal(store.get(normal.id).tasks[0].output, 'Agent answer.');
+  assert.equal(calls.solve, 1);
+});
+
+test('a reply claiming a PC action with no tool call is retried instead of trusted', async () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'pipe-claim-'));
+  const work = path.join(base, 'work');
+  fs.mkdirSync(work);
+  const tools = createTools({ system: createSystem({ roots: [{ alias: 'work', dir: work }] }) });
+  const { pipeline, store, calls } = makeSetup({
+    tools,
+    solveFor: (user, n) => {
+      if (n === 1) return agentJson({ reply: 'I ran the command successfully. Output: hi' });
+      return agentJson({ reply: 'Main command nahi chala sakta bina tool ke — batao kaunsa command?' });
+    },
+  });
+  const started = pipeline.startJob('run echo hi on my PC');
+  await pipeline.wait(started.id);
+  const task = store.get(started.id).tasks[0];
+  assert.equal(calls.solve.length, 2);
+  assert.equal(task.status, 'done');
+  assert.equal(task.attempts, 2);
+  assert.equal(task.toolLog.length, 0);
+  assert.match(calls.solve[1].user, /no tool ran yet/);
+  assert.match(task.output, /command nahi chala/);
+
+  const liar = makeSetup({
+    tools,
+    solveFor: () => agentJson({ reply: 'I ran the command successfully.' }),
+  });
+  const bad = liar.pipeline.startJob('run echo hi on my PC');
+  await liar.pipeline.wait(bad.id);
+  const badTask = liar.store.get(bad.id).tasks[0];
+  assert.equal(badTask.status, 'failed');
+  assert.match(badTask.error, /no tool ran yet/);
+});
+
+test('repeated invalid tool calls are retried, not reported as success', async () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'pipe-invalid-'));
+  const work = path.join(base, 'work');
+  fs.mkdirSync(work);
+  const tools = createTools({ system: createSystem({ roots: [{ alias: 'work', dir: work }] }) });
+  const { pipeline, store, calls } = makeSetup({
+    tools,
+    solveFor: (user, n) => {
+      if (n <= 5) return agentJson({ reply: 'I ran it.', tools: [{ tool: 'run_command', command: 'echo hi', cwd: 'cmd' }] });
+      return agentJson({ reply: 'Command nahi chala — galat folder tha. Batao kahan chalana hai?' });
+    },
+  });
+  const started = pipeline.startJob('run echo hi in cmd');
+  await pipeline.wait(started.id);
+  const job = store.get(started.id);
+  const task = job.tasks[0];
+
+  assert.equal(calls.solve.length, 6);
+  assert.equal(task.status, 'done');
+  assert.equal(task.attempts, 2);
+  assert.equal(task.toolLog.every((e) => e.ok === false), true);
+  assert.equal(task.output, 'Command nahi chala — galat folder tha. Batao kahan chalana hai?');
+  assert.match(calls.solve[5].user, /Feedback from last attempt/);
+  assert.match(calls.solve[5].user, /Tool calls kept failing/);
+
+  const stuck = makeSetup({
+    tools,
+    solveFor: () => agentJson({ reply: 'I ran it.', tools: [{ tool: 'run_command', command: 'echo hi', cwd: 'cmd' }] }),
+  });
+  const bad = stuck.pipeline.startJob('run echo hi in cmd');
+  await stuck.pipeline.wait(bad.id);
+  const badTask = stuck.store.get(bad.id).tasks[0];
+  assert.equal(badTask.status, 'failed');
+  assert.match(badTask.error, /Tool calls kept failing/);
+});
+
+test('submit finishes instant commands before replying, and queues normal work for the agent', async () => {
+  let solved = 0;
+  const { pipeline, store } = makeSetup({
+    instant: async (text) => (text === 'open notepad' ? { output: 'Opened notepad.' } : null),
+    solveFor: () => {
+      solved++;
+      return agentJson({ reply: 'Agent answer.' });
+    },
+  });
+
+  const fast = await pipeline.submit('open notepad');
+  assert.equal(fast.status, 'done');
+  assert.equal(fast.tasks[0].instant, true);
+  assert.equal(fast.tasks[0].output, 'Opened notepad.');
+  assert.equal(solved, 0);
+
+  const slow = await pipeline.submit('plan my week');
+  await pipeline.wait(slow.id);
+  assert.equal(store.get(slow.id).status, 'done');
+  assert.equal(store.get(slow.id).tasks[0].output, 'Agent answer.');
+  assert.equal(solved, 1);
+  assert.equal(store.get(slow.id).tasks.length, 1);
+});
+
+test('jobs left running by a previous server process are closed on startup', () => {
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'todo-recover-')), 'jobs.json');
+  const stale = {
+    id: 'job_old',
+    text: 'old work',
+    title: 'old work',
+    status: 'running',
+    createdAt: 1,
+    finishedAt: null,
+    error: null,
+    tasks: [],
+    approvals: [{ id: 'apr_old', status: 'pending' }],
+  };
+  fs.writeFileSync(file, JSON.stringify([stale]));
+  const store = new Store(file);
+  const pipeline = new Pipeline({ llm: async () => '', store, mailer: {}, workspaceDir: path.join(path.dirname(file), 'ws') });
+  const job = store.get('job_old');
+  assert.equal(job.status, 'error');
+  assert.match(job.error, /Server restarted/);
+  assert.equal(job.approvals[0].status, 'expired');
+  assert.equal(pipeline.wait('job_old') instanceof Promise, true);
 });
 
 test('deleteJob removes the job and its workspace files', async () => {
-  const { pipeline, store, tmp } = makeSetup({ tasks: [{ title: 'Write launch plan', bucket: 'self' }] });
+  const { pipeline, store, tmp } = makeSetup({
+    solveFor: () => agentJson({ reply: 'Done.', files: [{ path: 'note.md', content: '# Note' }] }),
+  });
   const started = pipeline.startJob('Write launch plan');
   await pipeline.wait(started.id);
   const dir = path.join(tmp, started.id);
@@ -328,18 +500,4 @@ test('deleteJob removes the job and its workspace files', async () => {
   assert.equal(store.get(started.id), undefined);
   assert.equal(fs.existsSync(dir), false);
   assert.throws(() => pipeline.deleteJob(started.id), /Job not found/);
-});
-
-test('unsafe file paths are rejected and nothing is written outside the task workspace', async () => {
-  const { pipeline, store, tmp } = makeSetup({
-    tasks: [{ title: 'Write launch plan', bucket: 'self' }],
-    workerFor: () => JSON.stringify({ content: 'bad', files: [{ path: '../evil.txt', content: 'x' }], actions: [] }),
-  });
-  const started = pipeline.startJob('Write launch plan');
-  await pipeline.wait(started.id);
-  const job = store.get(started.id);
-
-  assert.equal(job.tasks[0].status, 'failed');
-  assert.match(job.tasks[0].error, /Unsafe path/);
-  assert.equal(fs.existsSync(path.join(tmp, started.id, 'evil.txt')), false);
 });

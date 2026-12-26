@@ -10,7 +10,7 @@ import { createPhone, findAdbPath, normalizePhone, PHONE_APPS } from '../lib/pho
 import { createTelegram } from '../lib/telegram.js';
 import { Pipeline } from '../lib/pipeline.js';
 import { Store } from '../lib/store.js';
-import { research } from '../lib/agents.js';
+import { createInstant } from '../lib/instant.js';
 
 const tmp = (p = 'core-') => fs.mkdtempSync(path.join(os.tmpdir(), p));
 
@@ -273,22 +273,14 @@ test('pipeline: a mutating tool waits for approval, then runs and finishes the t
   fs.mkdirSync(work);
   const sys = createSystem({ roots: [{ alias: 'work', dir: work }] });
   const tools = createTools({ system: sys });
-  let workerCalls = 0;
+  let agentCalls = 0;
   const llm = async (messages) => {
-    const sysPrompt = messages[0].content;
-    if (sysPrompt.startsWith('[CLASSIFIER]')) {
-      return JSON.stringify({ tasks: [{ title: 'Save note on PC', bucket: 'self', minutes: 5 }] });
+    if (!messages[0].content.startsWith('[AGENT]')) throw new Error('Unexpected prompt');
+    agentCalls++;
+    if (agentCalls === 1) {
+      return JSON.stringify({ reply: '', plan: ['Write file'], done: [], files: [], actions: [], tools: [{ tool: 'write_file', path: 'work/out.txt', content: 'saved by tool' }] });
     }
-    if (sysPrompt.startsWith('[RESEARCHER]')) return 'Write the file.';
-    if (sysPrompt.startsWith('[WORKER]')) {
-      workerCalls++;
-      if (workerCalls === 1) {
-        return JSON.stringify({ plan: ['Write file'], done: [], content: '', files: [], actions: [], tools: [{ tool: 'write_file', path: 'work/out.txt', content: 'saved by tool' }] });
-      }
-      return JSON.stringify({ plan: ['Write file'], done: ['Write file'], content: 'File saved on your PC.', files: [], actions: [], tools: [] });
-    }
-    if (sysPrompt.startsWith('[TESTER]')) return JSON.stringify({ pass: true, feedback: '' });
-    throw new Error('Unexpected prompt');
+    return JSON.stringify({ reply: 'File saved on your PC.', plan: ['Write file'], done: ['Write file'], files: [], actions: [], tools: [] });
   };
   const store = new Store(null);
   const pipeline = new Pipeline({ llm, store, mailer: {}, workspaceDir: path.join(base, 'ws'), tools });
@@ -315,18 +307,36 @@ test('pipeline: a mutating tool waits for approval, then runs and finishes the t
   assert.match(job.tasks[0].toolLog[0].output, /Wrote 13 bytes/);
 });
 
-test('research asks for capped JSON notes and falls back to plain text', async () => {
-  const calls = [];
-  const llm = async (messages, opts) => {
-    calls.push({ messages, opts });
-    return JSON.stringify({ notes: ['Check desktop first', '   ', 'Use PowerShell'] });
+test('instant commands run list, read, app and url without the LLM', async () => {
+  const opened = [];
+  const system = {
+    list: ({ path: p }) => `Listing ${p}:\n  a.txt`,
+    read: ({ path: p }) => `body of ${p}`,
+    apps: () => ['notepad'],
+    openApp: async ({ app }) => { opened.push(`app:${app}`); return `Opened ${app}.`; },
+    openUrl: async ({ url }) => { opened.push(`url:${url}`); return `Opened ${url}.`; },
   };
-  assert.equal(await research(llm, { title: 'List files' }), '- Check desktop first\n- Use PowerShell');
-  assert.equal(calls[0].opts.json, true);
-  assert.equal(calls[0].opts.maxTokens, 300);
-  assert.match(calls[0].messages[0].content, /\[RESEARCHER\].*"notes"/);
+  const instant = createInstant({ system });
 
-  assert.equal(await research(async () => 'plain notes', { title: 'x' }), 'plain notes');
+  const list = await instant('list files on my desktop');
+  assert.equal(list.output, 'Listing desktop:\n  a.txt');
+  assert.equal(list.toolLog[0].tool, 'list_files');
+
+  const read = await instant('read desktop/a.txt');
+  assert.equal(read.output, 'body of desktop/a.txt');
+  assert.equal(read.toolLog[0].tool, 'read_file');
+
+  assert.equal((await instant('open notepad')).output, 'Opened notepad.');
+  assert.equal((await instant('open example.com')).output, 'Opened https://example.com/.');
+  assert.equal((await instant('open calculator')), null);
+  assert.equal(await instant('write a launch plan'), null);
+  assert.equal(await instant('list files in mars'), null);
+  assert.deepEqual(opened, ['app:notepad', 'url:https://example.com/']);
+
+  const failing = createInstant({ system: { ...system, list: () => { throw new Error('Folder not found'); } } });
+  const bad = await failing('list files on my desktop');
+  assert.equal(bad.failed, true);
+  assert.match(bad.output, /Folder not found/);
 });
 
 /* ---------- phone ---------- */

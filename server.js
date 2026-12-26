@@ -13,6 +13,7 @@ import { createTelegram } from './lib/telegram.js';
 import { createAuth, createLoginGuard, isLoopback, parseCookies } from './lib/auth.js';
 import { Memory, parseRemember } from './lib/memory.js';
 import { Scheduler } from './lib/schedules.js';
+import { createInstant } from './lib/instant.js';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const publicDir = path.join(root, 'public');
@@ -50,11 +51,11 @@ function buildContext(currentJob) {
     .reverse();
   if (recent.length) {
     const lines = recent.map((j) => {
-      const tasks = (j.tasks || [])
-        .filter((t) => t.title)
-        .map((t) => `  - ${clipText(t.title, 120)} [${t.bucket}, ${t.status}]${t.output ? `: ${clipText(t.output, 300)}` : ''}`)
-        .join('\n');
-      return `- User asked: "${clipText(j.text, 220)}" (${j.status})${tasks ? `\n${tasks}` : ''}`;
+      const results = (j.tasks || [])
+        .map((t) => clipText(t.output || t.error || '', 300))
+        .filter(Boolean)
+        .join(' ');
+      return `- User asked: "${clipText(j.text, 220)}" (${j.status})${results ? ` → ${results}` : ''}`;
     });
     parts.push(`Recent work (oldest first):\n${lines.join('\n')}`);
   }
@@ -72,6 +73,7 @@ const pipeline = new Pipeline({
   mailer: createMailer(),
   workspaceDir: path.join(root, 'workspace'),
   tools,
+  instant: createInstant({ system }),
   getContext: (job) => buildContext(job),
   onApproval: (job, apr) => tg?.notifyApproval(job, apr),
   onFinished: (job) => tg?.notifyFinished(job),
@@ -87,7 +89,7 @@ const scheduler = new Scheduler({
 });
 
 // Shared by the HTTP API and Telegram: remember commands and schedules are handled without the LLM.
-function submitText(text) {
+async function submitText(text) {
   const clean = String(text ?? '').trim();
   if (!clean) throw new PipelineError('text is required');
   const remember = parseRemember(clean);
@@ -97,14 +99,14 @@ function submitText(text) {
   }
   const schedule = scheduler.create(clean);
   if (schedule) return { scheduled: true, schedule };
-  return pipeline.startJob(clean);
+  return pipeline.submit(clean);
 }
 
 tg = createTelegram({
   token: process.env.TELEGRAM_BOT_TOKEN || '',
   chatIds,
   onMessage: async (text) => {
-    const r = submitText(text);
+    const r = await submitText(text);
     return r.scheduled ? { id: r.schedule.id, title: `Scheduled: ${r.schedule.label} — ${r.schedule.text}` } : r;
   },
   onCallback: async (jobId, aprId, decision) => {
@@ -226,7 +228,7 @@ const server = http.createServer(async (req, res) => {
       }
       if (p === '/api/jobs' && req.method === 'POST') {
         const { text } = await readBody(req);
-        return send(res, 201, submitText(text));
+        return send(res, 201, await submitText(text));
       }
       m = p.match(/^\/api\/jobs\/([\w-]+)$/);
       if (m && req.method === 'GET') {

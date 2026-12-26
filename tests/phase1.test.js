@@ -110,20 +110,14 @@ test('Scheduler fires due jobs, advances repeats and persists', () => {
   assert.equal(reloaded.remove('sch_missing'), false);
 });
 
-function makePipeline({ context = '', worker } = {}) {
+function makePipeline({ context = '', agent } = {}) {
   const prompts = [];
   const llm = async (messages) => {
     prompts.push(messages);
-    const sys = messages[0].content;
-    if (sys.startsWith('[CLASSIFIER]')) {
-      return JSON.stringify({ tasks: [{ title: 'Write launch plan', bucket: 'self', minutes: 20 }] });
-    }
-    if (sys.startsWith('[RESEARCHER]')) return 'Notes';
-    if (sys.startsWith('[WORKER]')) {
-      return worker ? worker(prompts.length) : JSON.stringify({ content: 'Plan done', files: [], actions: [] });
-    }
-    if (sys.startsWith('[TESTER]')) return JSON.stringify({ pass: true, feedback: '' });
-    throw new Error('Unexpected prompt');
+    if (!messages[0].content.startsWith('[AGENT]')) throw new Error('Unexpected prompt');
+    return agent
+      ? agent(prompts.length)
+      : JSON.stringify({ reply: 'Plan done', plan: [], done: [], files: [], actions: [], tools: [] });
   };
   const tmp = tmpDir();
   const store = new Store(null);
@@ -137,16 +131,17 @@ function makePipeline({ context = '', worker } = {}) {
   return { pipeline, store, prompts };
 }
 
-test('planner steps are saved on the task and follow-up context reaches classifier and worker', async () => {
+test('planner steps are saved on the task and follow-up context reaches the agent', async () => {
   const { pipeline, store, prompts } = makePipeline({
     context: 'Memory:\n- My name is Vipul',
-    worker: () =>
+    agent: () =>
       JSON.stringify({
+        reply: 'Plan done',
         plan: ['Draft outline', 'Write final plan', 'Save file'],
         done: ['Draft outline', 'Write final plan', 'Save file'],
-        content: 'Plan done',
         files: [{ path: 'plan.md', content: '# Plan\nStep 1' }],
         actions: [],
+        tools: [],
       }),
   });
   const started = pipeline.startJob('Write launch plan');
@@ -157,11 +152,8 @@ test('planner steps are saved on the task and follow-up context reaches classifi
   assert.deepEqual(job.tasks[0].plan, ['Draft outline', 'Write final plan', 'Save file']);
   assert.deepEqual(job.tasks[0].stepsDone, ['Draft outline', 'Write final plan', 'Save file']);
 
-  const classifier = prompts.find((m) => m[0].content.startsWith('[CLASSIFIER]'));
-  assert.match(classifier[0].content, /My name is Vipul/);
-  const worker = prompts.find((m) => m[0].content.startsWith('[WORKER]'));
-  assert.match(worker[1].content, /My name is Vipul/);
-  assert.match(worker[0].content, /"plan"/);
+  assert.match(prompts[0][0].content, /"plan"/);
+  assert.match(prompts[0][1].content, /My name is Vipul/);
 });
 
 test('recordNote stores a done job without calling the LLM', () => {
