@@ -124,6 +124,7 @@ function toolHtml(task) {
   const details = log
     .map((e) => `${e.ok ? '✓' : '✕'} ${e.tool}(${JSON.stringify(e.args || {})})\n  ${clipText(e.output, 700)}`)
     .join('\n\n');
+  if (task.instant) return `<div class="tool-row">${chips}</div>`;
   return `<div class="tool-row">${chips}</div><details class="tool-details"><summary>System actions (${log.length})</summary><pre>${esc(details)}</pre></details>`;
 }
 
