@@ -27,6 +27,11 @@ const JOB_STATUS = {
 };
 
 let jobs = [];
+let memories = [];
+let schedules = [];
+let memoryJson = '';
+let scheduleJson = '';
+let toastTimer = null;
 let currentId = localStorage.getItem('todo.current') || null;
 let lastJobJson = '';
 const autoShown = new Set();
@@ -82,6 +87,83 @@ function timeSaved(tasks) {
   const manual = done.reduce((n, t) => n + t.estMinutes, 0);
   const agentMs = done.reduce((n, t) => n + (t.agentMs || 0), 0);
   return { count: done.length, manual, agentMs, saved: Math.round(manual - agentMs / 60000) };
+}
+
+function clipText(v, n) {
+  const t = String(v ?? '').trim();
+  return t.length > n ? `${t.slice(0, n)}…` : t;
+}
+
+function showToast(msg) {
+  const el = $('#toast');
+  if (!el) return;
+  el.textContent = msg;
+  el.classList.remove('hidden');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.add('hidden'), 3600);
+}
+
+function fmtNext(ts) {
+  const d = new Date(ts);
+  const diff = Math.max(0, Math.round((ts - Date.now()) / 60000));
+  const when = d.toLocaleString(undefined, { weekday: 'short', hour: '2-digit', minute: '2-digit' });
+  if (diff < 1) return `in under 1 min · ${when}`;
+  if (diff < 60) return `in ${diff} min · ${when}`;
+  return when;
+}
+
+/* ---------- Memory ---------- */
+function renderMemory() {
+  const el = $('#memoryList');
+  if (!el) return;
+  const json = JSON.stringify(memories);
+  if (json === memoryJson) return;
+  memoryJson = json;
+  el.innerHTML = memories.length
+    ? memories
+        .map(
+          (m) => `<span class="mem-chip"><span>${esc(m.text)}</span><button class="chip-x" data-delete-memory="${esc(m.id)}" aria-label="Remove memory">×</button></span>`
+        )
+        .join('')
+    : '<span class="empty-note">Kuch yaad nahi — “remember mera naam Vipul hai” likho ya add karo.</span>';
+}
+
+async function addMemory(text) {
+  const clean = text.trim();
+  if (!clean) return;
+  try {
+    await api('/api/memory', { method: 'POST', body: JSON.stringify({ text: clean }) });
+    $('#memoryInput').value = '';
+    await refresh();
+    showToast('Memory mein save ho gaya.');
+  } catch (err) {
+    if (err.status === 401) return showLogin();
+    alert(err.message);
+  }
+}
+
+/* ---------- Schedules ---------- */
+function renderSchedules() {
+  const el = $('#scheduleList');
+  const sec = $('#scheduleSection');
+  if (!el || !sec) return;
+  sec.classList.toggle('hidden', !schedules.length);
+  const json = JSON.stringify(schedules);
+  if (json === scheduleJson) return;
+  scheduleJson = json;
+  el.innerHTML = schedules
+    .map(
+      (s) => `
+      <div class="schedule-item">
+        <div>
+          <b>${esc(s.label)}</b>
+          <span class="schedule-text">${esc(s.text)}</span>
+          <small>Next: ${esc(fmtNext(s.nextRunAt))}</small>
+        </div>
+        <button class="chip-x" data-delete-schedule="${esc(s.id)}" aria-label="Delete schedule">×</button>
+      </div>`
+    )
+    .join('');
 }
 
 /* ---------- Health ---------- */
@@ -147,6 +229,15 @@ function taskHtml(job, t) {
   const saveChip = t.estMinutes
     ? `<span class="save-chip">${t.status === 'done' ? `saves ≈ ${fmtMinutes(t.estMinutes)}` : `≈ ${fmtMinutes(t.estMinutes)} manual`}</span>`
     : '';
+  const planHtml =
+    Array.isArray(t.plan) && t.plan.length
+      ? `<div class="plan-list">${t.plan
+          .map((p, i) => {
+            const done = t.status === 'done' || (t.stepsDone || []).includes(p);
+            return `<span class="plan-step ${done ? 'done' : ''}"><i>${done ? '✓' : i + 1}</i>${esc(p)}</span>`;
+          })
+          .join('')}</div>`
+      : '';
   return `
     <article class="task">
       <div class="task-top">
@@ -161,6 +252,7 @@ function taskHtml(job, t) {
               .join('<span class="step-line"></span>')}
             ${saveChip}
           </div>
+          ${planHtml}
         </div>
         <span class="pill s-${esc(t.status)}">${esc(STATUS[t.status] || t.status)}</span>
       </div>
@@ -210,6 +302,22 @@ function savedBar(s) {
     </div>`;
 }
 
+function replyHtml(job) {
+  const tasks = job.tasks || [];
+  if (!tasks.length) return '<p class="reply-muted">Classifying your work…</p>';
+  return tasks
+    .map((t) => {
+      let line;
+      if (t.status === 'done' && t.output) line = esc(t.output);
+      else if (t.status === 'waiting_approval') line = 'Waiting for your approval — review the card below.';
+      else if (t.status === 'failed') line = `Failed: ${esc(t.error || t.feedback || 'see below')}`;
+      else if (t.status === 'cancelled') line = 'Cancelled.';
+      else line = 'Working on it…';
+      return `<div class="reply-item"><b>${esc(t.title)} · ${esc(STATUS[t.status] || t.status)}</b><p>${line}</p></div>`;
+    })
+    .join('');
+}
+
 function jobHtml(job) {
   const tasks = job.tasks || [];
   const groups = ['self', 'outside', 'yours']
@@ -217,6 +325,10 @@ function jobHtml(job) {
     .filter((g) => g.list.length);
 
   return `
+    <div class="chat-thread">
+      <div class="bubble user"><small>You</small><p>${esc(job.text)}</p></div>
+      <div class="bubble agent"><small>Agent · ${esc(JOB_STATUS[job.status] || job.status)}</small>${replyHtml(job)}</div>
+    </div>
     <div class="job-head">
       <div>
         <p class="kicker">Current work</p>
@@ -400,13 +512,23 @@ function closeDone() {
 /* ---------- Data loop ---------- */
 async function refresh() {
   let list;
+  let memList;
+  let schedList;
   try {
-    list = await api('/api/jobs');
+    [list, memList, schedList] = await Promise.all([
+      api('/api/jobs'),
+      api('/api/memory').catch(() => memories),
+      api('/api/schedules').catch(() => schedules),
+    ]);
   } catch (err) {
     if (err.status === 401) showLogin();
     return;
   }
   jobs = Array.isArray(list) ? list : [];
+  memories = Array.isArray(memList) ? memList : [];
+  schedules = Array.isArray(schedList) ? schedList : [];
+  renderMemory();
+  renderSchedules();
   renderHistory();
 
   if (currentId && !jobs.some((j) => j.id === currentId)) {
@@ -443,11 +565,17 @@ async function submitWork() {
   const btn = $('#runBtn');
   btn.disabled = true;
   try {
-    const job = await api('/api/jobs', { method: 'POST', body: JSON.stringify({ text }) });
+    const res = await api('/api/jobs', { method: 'POST', body: JSON.stringify({ text }) });
     input.value = '';
-    localStorage.setItem('todo.current', job.id);
-    currentId = job.id;
+    if (res.scheduled) {
+      showToast(`Scheduled: ${res.schedule.label} — ${res.schedule.text}`);
+      await refresh();
+      return;
+    }
+    localStorage.setItem('todo.current', res.id);
+    currentId = res.id;
     lastJobJson = '';
+    if (String(res.title || '').startsWith('Remember:')) showToast('Memory mein save ho gaya.');
     await refresh();
   } catch (err) {
     if (err.status === 401) return showLogin();
@@ -465,6 +593,35 @@ $('#workInput').addEventListener('keydown', (e) => {
 $('#history').addEventListener('click', (e) => {
   const btn = e.target.closest('.hist-item');
   if (btn) selectJob(btn.dataset.id);
+});
+$('#memoryForm').addEventListener('submit', (e) => {
+  e.preventDefault();
+  addMemory($('#memoryInput').value);
+});
+$('#memoryList').addEventListener('click', async (e) => {
+  const btn = e.target.closest('[data-delete-memory]');
+  if (!btn) return;
+  btn.disabled = true;
+  try {
+    await api(`/api/memory/${btn.dataset.deleteMemory}`, { method: 'DELETE' });
+    await refresh();
+  } catch (err) {
+    alert(err.message);
+    btn.disabled = false;
+  }
+});
+$('#scheduleList').addEventListener('click', async (e) => {
+  const btn = e.target.closest('[data-delete-schedule]');
+  if (!btn) return;
+  btn.disabled = true;
+  try {
+    await api(`/api/schedules/${btn.dataset.deleteSchedule}`, { method: 'DELETE' });
+    await refresh();
+    showToast('Schedule hata diya.');
+  } catch (err) {
+    alert(err.message);
+    btn.disabled = false;
+  }
 });
 $('#jobArea').addEventListener('click', async (e) => {
   const del = e.target.closest('[data-delete-job]');

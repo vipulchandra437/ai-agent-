@@ -11,6 +11,8 @@ import { createPhone } from './lib/phone.js';
 import { createTools } from './lib/tools.js';
 import { createTelegram } from './lib/telegram.js';
 import { createAuth, createLoginGuard, isLoopback, parseCookies } from './lib/auth.js';
+import { Memory, parseRemember } from './lib/memory.js';
+import { Scheduler } from './lib/schedules.js';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const publicDir = path.join(root, 'public');
@@ -26,9 +28,38 @@ const auth = createAuth(pin);
 const loginGuard = createLoginGuard();
 
 const store = new Store(path.join(root, 'data', 'jobs.json'));
+const memory = new Memory(path.join(root, 'data', 'memory.json'));
 const system = createSystem();
 const phone = createPhone({ projectRoot: root });
 const tools = createTools({ system, phone });
+
+const clipText = (s, n) => {
+  const t = String(s ?? '').replace(/\s+/g, ' ').trim();
+  return t.length > n ? `${t.slice(0, n)}…` : t;
+};
+
+// Memory + the last few jobs give the agent follow-up context ("fix it", "send that").
+function buildContext(currentJob) {
+  const parts = [];
+  const mem = memory.promptText();
+  if (mem) parts.push(`Memory:\n${mem}`);
+  const recent = store
+    .list()
+    .filter((j) => j.id !== currentJob?.id && j.text && !parseRemember(j.text))
+    .slice(0, 3)
+    .reverse();
+  if (recent.length) {
+    const lines = recent.map((j) => {
+      const tasks = (j.tasks || [])
+        .filter((t) => t.title)
+        .map((t) => `  - ${clipText(t.title, 120)} [${t.bucket}, ${t.status}]${t.output ? `: ${clipText(t.output, 300)}` : ''}`)
+        .join('\n');
+      return `- User asked: "${clipText(j.text, 220)}" (${j.status})${tasks ? `\n${tasks}` : ''}`;
+    });
+    parts.push(`Recent work (oldest first):\n${lines.join('\n')}`);
+  }
+  return parts.join('\n\n');
+}
 
 const chatIds = (process.env.TELEGRAM_CHAT_IDS || '')
   .split(',')
@@ -41,8 +72,18 @@ const pipeline = new Pipeline({
   mailer: createMailer(),
   workspaceDir: path.join(root, 'workspace'),
   tools,
+  getContext: (job) => buildContext(job),
   onApproval: (job, apr) => tg?.notifyApproval(job, apr),
   onFinished: (job) => tg?.notifyFinished(job),
+});
+
+const scheduler = new Scheduler({
+  file: path.join(root, 'data', 'schedules.json'),
+  onDue: (schedule) => {
+    const job = pipeline.startJob(schedule.text);
+    console.log(`Scheduled: ${schedule.label} → ${schedule.text} (${job.id})`);
+    return job.id;
+  },
 });
 tg = createTelegram({
   token: process.env.TELEGRAM_BOT_TOKEN || '',
@@ -141,15 +182,44 @@ const server = http.createServer(async (req, res) => {
     if (p.startsWith('/api/')) {
       if (!authed) throw new PipelineError('PIN required', 401);
 
+      if (p === '/api/memory' && req.method === 'GET') {
+        return send(res, 200, memory.list());
+      }
+      if (p === '/api/memory' && req.method === 'POST') {
+        const { text } = await readBody(req);
+        if (!text || !String(text).trim()) throw new PipelineError('text is required');
+        return send(res, 201, memory.add(text));
+      }
+      let m = p.match(/^\/api\/memory\/([\w-]+)$/);
+      if (m && req.method === 'DELETE') {
+        if (!memory.remove(m[1])) throw new PipelineError('Memory not found', 404);
+        return send(res, 200, { ok: true });
+      }
+      if (p === '/api/schedules' && req.method === 'GET') {
+        return send(res, 200, scheduler.list());
+      }
+      m = p.match(/^\/api\/schedules\/([\w-]+)$/);
+      if (m && req.method === 'DELETE') {
+        if (!scheduler.remove(m[1])) throw new PipelineError('Schedule not found', 404);
+        return send(res, 200, { ok: true });
+      }
       if (p === '/api/jobs' && req.method === 'GET') {
         return send(res, 200, store.list());
       }
       if (p === '/api/jobs' && req.method === 'POST') {
         const { text } = await readBody(req);
-        if (!text || !text.trim()) throw new PipelineError('text is required');
-        return send(res, 201, pipeline.startJob(text.trim()));
+        const clean = String(text ?? '').trim();
+        if (!clean) throw new PipelineError('text is required');
+        const remember = parseRemember(clean);
+        if (remember) {
+          const item = memory.add(remember);
+          return send(res, 201, pipeline.recordNote(clean, `Remember: ${item.text}`, `Yaad rakh liya: ${item.text}`));
+        }
+        const schedule = scheduler.create(clean);
+        if (schedule) return send(res, 201, { scheduled: true, schedule });
+        return send(res, 201, pipeline.startJob(clean));
       }
-      let m = p.match(/^\/api\/jobs\/([\w-]+)$/);
+      m = p.match(/^\/api\/jobs\/([\w-]+)$/);
       if (m && req.method === 'GET') {
         const job = store.get(m[1]);
         if (!job) throw new PipelineError('Job not found', 404);
@@ -189,6 +259,9 @@ server.listen(port, host, () => {
   console.log(`To-Do Agent running → http://localhost:${port}`);
   if (!loopbackHost) console.log(`Phone on same Wi-Fi: http://<PC-IP>:${port} (PIN required)`);
   console.log(`Allowed folders: ${system.roots().map((r) => `${r.alias}=${r.dir}`).join(' | ')}`);
+  scheduler.start();
+  const pending = scheduler.list().length;
+  if (pending) console.log(`Schedules: ${pending} active next=${new Date(scheduler.list()[0].nextRunAt).toLocaleString()}`);
   if (tg.polling) {
     tg.start();
     console.log(

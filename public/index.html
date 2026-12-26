@@ -35,11 +35,29 @@
 
       <section class="composer glass">
         <label class="sr-only" for="workInput">What do you want to get done?</label>
-        <textarea id="workInput" rows="3" placeholder="Example: Research 3 competitors, write a launch email to client@example.com, and prepare a budget plan."></textarea>
+        <textarea id="workInput" rows="3" placeholder="Example: Plan my week and save it as plan.md — or follow up on the last work."></textarea>
         <div class="composer-row">
-          <span class="hint">Self runs automatically · Outside &amp; Yours wait for your approval · Ctrl + Enter</span>
+          <span class="hint">Self auto · Outside &amp; Yours need approval · Schedule: "every day at 9am …" · Remember: "remember …"</span>
           <button id="runBtn" class="primary-btn"><span>Run work</span><span class="arrow">→</span></button>
         </div>
+      </section>
+
+      <section class="panel glass memory-panel" aria-labelledby="memoryLabel">
+        <div class="panel-head">
+          <p class="label" id="memoryLabel">Memory</p>
+          <span class="panel-hint">“remember …” bolne pe bhi save hota hai</span>
+        </div>
+        <div id="memoryList" class="chip-row"></div>
+        <form id="memoryForm" class="memory-form">
+          <label class="sr-only" for="memoryInput">Add memory</label>
+          <input id="memoryInput" class="memory-input" type="text" maxlength="500" placeholder="Yaad rakhne wali baat… (e.g. mera naam Vipul hai)" />
+          <button class="mini-btn" type="submit">Add</button>
+        </form>
+      </section>
+
+      <section class="recent hidden" id="scheduleSection">
+        <p class="label">Scheduled</p>
+        <div id="scheduleList" class="schedule-list"></div>
       </section>
 
       <section class="recent hidden" id="recentSection">
@@ -100,6 +118,7 @@
     </div>
   </div>
 
+  <div id="toast" class="toast hidden" role="status"></div>
   <script src="/app.js"></script>
 </body>
 </html>
