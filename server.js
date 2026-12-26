@@ -14,6 +14,7 @@ import { createAuth, createLoginGuard, isLoopback, parseCookies } from './lib/au
 import { Memory, parseRemember } from './lib/memory.js';
 import { Scheduler } from './lib/schedules.js';
 import { createInstant } from './lib/instant.js';
+import { createSysinfo } from './lib/sysinfo.js';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const publicDir = path.join(root, 'public');
@@ -32,7 +33,8 @@ const store = new Store(path.join(root, 'data', 'jobs.json'));
 const memory = new Memory(path.join(root, 'data', 'memory.json'));
 const system = createSystem({ projectRoot: root });
 const phone = createPhone({ projectRoot: root });
-const tools = createTools({ system, phone });
+const sysinfo = createSysinfo();
+const tools = createTools({ system, phone, sysinfo });
 
 const clipText = (s, n) => {
   const t = String(s ?? '').replace(/\s+/g, ' ').trim();
@@ -73,7 +75,7 @@ const pipeline = new Pipeline({
   mailer: createMailer(),
   workspaceDir: path.join(root, 'workspace'),
   tools,
-  instant: createInstant({ system }),
+  instant: createInstant({ system, sysinfo }),
   getContext: (job) => buildContext(job),
   onApproval: (job, apr) => tg?.notifyApproval(job, apr),
   onFinished: (job) => tg?.notifyFinished(job),

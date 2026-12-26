@@ -402,6 +402,19 @@ test('a reply claiming a PC action with no tool call is retried instead of trust
   const badTask = liar.store.get(bad.id).tasks[0];
   assert.equal(badTask.status, 'failed');
   assert.match(badTask.error, /no tool ran yet/);
+
+  const hinglish = makeSetup({
+    tools,
+    solveFor: (user, n) => {
+      if (n === 1) return agentJson({ reply: 'Maine temp files clean kar diya, RAM free ho gaya.' });
+      return agentJson({ reply: 'Temp files main clean nahi kar sakta tool ke bina.' });
+    },
+  });
+  const h = hinglish.pipeline.startJob('clean temp files');
+  await hinglish.pipeline.wait(h.id);
+  assert.equal(hinglish.calls.solve.length, 2);
+  assert.match(hinglish.calls.solve[1].user, /no tool ran yet/);
+  assert.equal(hinglish.store.get(h.id).tasks[0].status, 'done');
 });
 
 test('repeated invalid tool calls are retried, not reported as success', async () => {

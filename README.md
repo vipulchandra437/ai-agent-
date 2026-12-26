@@ -8,8 +8,10 @@ Local AI work agent powered by **Ollama**. Write what you want in plain language
    - `remember mera naam Vipul hai` — saved to memory, shown in chat
    - `list files on my desktop` / `read desktop/notes.txt`
    - `open notepad` / `open example.com`
+   - `check my system` / `system status` / `mera pc slow kyu hai` — live PC report (CPU load, RAM, disks, battery, top memory processes, startup apps)
+   - `clean temp files` / `kill process 1234` — real actions that always show an approval card first (temp = `%TEMP%` files older than 2 days; in-use files are skipped)
    - schedules and reminders (see below)
-2. **One fast agent** — for open-ended work (writing, plans, files, research, code) a single agent call returns the reply, a short plan and any file contents. Read-only tools run right away; mutating tools (write/delete/run command/phone) wait for your approval and then the agent finishes the job. Files are verified in code, retries are capped at 2 attempts.
+2. **One fast agent** — for open-ended work (writing, plans, files, research, code, system health) a single agent call returns the reply, a short plan and any file contents. Read-only tools (`list_files`, `read_file`, `system_report`) run right away; mutating tools (write/delete/run command/phone, `kill_process`, `clean_temp`) wait for your approval and then the agent finishes the job. Files are verified in code, retries are capped at 2 attempts.
 3. **Chat-style thread** — streaming reply with a live step timeline; follow-ups ("isko theek karo", "send it") get your memory and the last few jobs as context.
 4. **Memory & Schedules drawers** — header buttons open slide-over panels; memories are saved in `data/memory.json`, schedules in `data/schedules.json`, and both are used in later prompts.
 5. **Scheduled jobs / reminders** — type in the composer, e.g.:
@@ -53,7 +55,7 @@ Email sending is disabled until SMTP details are added to `.env`; it sends **onl
 npm test
 ```
 
-Runs the `node:test` suite with a fake LLM (no Ollama needed): instant commands, single-agent replies/plans/streaming, tool approvals, email approvals, retries, file sandbox, mailer (real SMTP path), memory, schedule parser + scheduler, model preference, PIN auth + login guard, system tools sandbox, phone ADB, Telegram approvals.
+Runs the `node:test` suite with a fake LLM (no Ollama needed): instant commands, system report + temp-clean/kill-process approval actions, single-agent replies/plans/streaming, tool approvals, email approvals, retries, file sandbox, mailer (real SMTP path), memory, schedule parser + scheduler, model preference, PIN auth + login guard, system tools sandbox, phone ADB, Telegram approvals.
 
 ## Project layout
 
@@ -61,7 +63,8 @@ Runs the `node:test` suite with a fake LLM (no Ollama needed): instant commands,
 server.js            HTTP server + API (auth, jobs, memory, schedules) + static UI
 lib/ollama.js        Ollama chat client (with streaming) + model preference
 lib/agents.js        Single agent prompt + JSON parsing helpers
-lib/instant.js       Instant commands (list/read files, open app/URL) without the LLM
+lib/instant.js       Instant commands (list/read files, open app/URL, system report/clean/kill) without the LLM
+lib/sysinfo.js       PC health report + safe system actions (clean %TEMP%, stop a process)
 lib/pipeline.js      Job orchestration, instant path, tool loop, approvals, retries, file sandbox
 lib/memory.js        User memory store + "remember ..." parser
 lib/schedules.js     Natural-language schedule parser + timer scheduler
@@ -95,4 +98,5 @@ data/                Saved jobs, memory, schedules
 - Emails/messages are **never** sent without explicit approval.
 - Agent-created files are sandboxed inside `workspace/<job>/<task>/`; path traversal is rejected.
 - Real-system tools are limited to allowed folders (`ALLOWED_DIRS`), `.env` is blocked, and mutating tools wait for approval.
+- System actions: `system_report` is read-only; `kill_process` (PID >= 8, never the app's own process) and `clean_temp` (only `%TEMP%` files older than 2 days) always need approval.
 - Secrets stay in `.env` (never hardcoded). Remote access requires `APP_PIN`.
