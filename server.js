@@ -15,6 +15,7 @@ import { Memory, parseRemember } from './lib/memory.js';
 import { Scheduler } from './lib/schedules.js';
 import { createInstant } from './lib/instant.js';
 import { createSysinfo } from './lib/sysinfo.js';
+import SSE from './lib/sse.js';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const publicDir = path.join(root, 'public');
@@ -78,8 +79,16 @@ const pipeline = new Pipeline({
   instant: createInstant({ system, sysinfo }),
   getContext: (job) => buildContext(job),
   onApproval: (job, apr) => tg?.notifyApproval(job, apr),
-  onFinished: (job) => tg?.notifyFinished(job),
+  onFinished: (job) => {
+    tg?.notifyFinished(job);
+    sse.completeJob(job.id, job.tasks[0]?.output || '');
+  },
 });
+
+// SSE — server-sent events for live job streaming
+const sse = new SSE({ interval: 400, maxBuffer: 2000 });
+sse.setStore(store);
+sse.startServer(server, io);
 
 const scheduler = new Scheduler({
   file: path.join(root, 'data', 'schedules.json'),
@@ -101,7 +110,12 @@ async function submitText(text) {
   }
   const schedule = scheduler.create(clean);
   if (schedule) return { scheduled: true, schedule };
-  return pipeline.submit(clean);
+  const job = await pipeline.submit(clean);
+  // Register job with SSE for live streaming
+  sse.registerJob(job.id, '');
+  // Job progress is pushed via pipeline.onFinished;
+  // Initial state is already in the store; SSE will pick it up on connect.
+  return job;
 }
 
 tg = createTelegram({
